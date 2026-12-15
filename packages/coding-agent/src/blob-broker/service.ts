@@ -11,11 +11,13 @@
 import * as path from "node:path";
 import { type Context, type ImageContent, type Model, messageImageBlocks } from "@oh-my-pi/pi-ai/types";
 import { errorMessage, getBlobsDir, logger } from "@oh-my-pi/pi-utils";
+import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import type { Settings } from "../config/settings";
 import { daemonClient } from "../daemon/client";
 import { canonicalProjectDir } from "../daemon/paths";
 import { type DaemonClient, type DaemonTunnel, projectScope } from "../daemon/protocol";
+import { clampProviderContextImageBytes } from "../session/provider-image-budget";
 import { lineReader } from "../utils/line-reader";
 import type * as LocalBroker from "./broker";
 import type { BlobBackend } from "./broker";
@@ -26,6 +28,7 @@ import {
 	contextHasProviderFiles,
 	decorateContextImages,
 	inlineContextImages,
+	mapContextImages,
 	supportsRemoteImageUrls,
 } from "./context-images";
 import {
@@ -512,6 +515,10 @@ export class ImageUrlService {
 	#publicationByUrl = new Map<string, BlobPublication>();
 	/** Backend range and content key retained by URL for ordered fallback. */
 	#publicationSourceByUrl = new Map<string, { rangeStart: number; rangeEnd: number; hash: string }>();
+	/** Reference each image was first sent with per provider, in the epoch it was sent (see {@link decorateContext}). */
+	#sentForms = new LRUCache<string, { epoch: number; url?: string; providerFile?: ImageContent["providerFile"] }>({
+		max: 2048,
+	});
 	#daemonEnabled: boolean;
 	#providerFiles: ProviderFileManager | undefined;
 	#providerFilePosition: number;
@@ -585,7 +592,12 @@ export class ImageUrlService {
 	 * represent an image wins; provider-native upload failures continue into
 	 * the following URL destinations without changing the session context.
 	 */
-	async decorateContext(context: Context, model: Model): Promise<Context> {
+	async decorateContext(
+		context: Context,
+		model: Model,
+		sentFormEpoch?: number,
+		onSentFormsMoved?: () => void,
+	): Promise<Context> {
 		if (!contextHasImages(context)) return context;
 		const position = Math.min(this.#providerFilePosition, this.#configs.length);
 		let decorated = context;
@@ -606,8 +618,72 @@ export class ImageUrlService {
 				`range:${position}:${this.#configs.length}`,
 			);
 		}
+		if (sentFormEpoch !== undefined) {
+			const kept = this.#keepSentForms(decorated, model, sentFormEpoch);
+			// Images kept inline that now have a reference would push the request over the provider's
+			// byte budget, and the clamp would drop images and move the prefix anyway: send the
+			// references instead, and keep those from here on.
+			if (kept !== decorated && clampProviderContextImageBytes(kept, model) !== kept) {
+				this.#recordSentForms(decorated, model, sentFormEpoch);
+				onSentFormsMoved?.();
+			} else {
+				decorated = kept;
+			}
+		}
 		await this.#recordSavings(context, decorated, model);
 		return decorated;
+	}
+
+	#sentFormKey(model: Model, block: ImageContent): string {
+		return `${model.provider}\0${block.mimeType}\0${Bun.hash(block.data)}`;
+	}
+
+	/** Records every image's form in `context` as the one it was sent with in `epoch`. */
+	#recordSentForms(context: Context, model: Model, epoch: number): void {
+		mapContextImages(context, block => {
+			if (block.data) {
+				this.#sentForms.set(this.#sentFormKey(model, block), {
+					epoch,
+					url: block.url,
+					providerFile: block.providerFile,
+				});
+			}
+			return block;
+		});
+	}
+
+	/**
+	 * With `sentFormEpoch` (the cached provider requests), an image keeps the reference it was first
+	 * sent with until the epoch moves: one sent inline stays inline after its upload lands, and one sent
+	 * by URL keeps that URL while it is still published. Only an unusable reference (quarantined
+	 * provider, expired URL) switches, since sending it would fail.
+	 */
+	#keepSentForms(context: Context, model: Model, epoch: number): Context {
+		return mapContextImages(context, block => {
+			if (!block.data) return block;
+			const { url, providerFile, ...inline } = block;
+			const key = this.#sentFormKey(model, block);
+			const sent = this.#sentForms.get(key);
+			if (sent?.epoch !== epoch) {
+				this.#sentForms.set(key, { epoch, url, providerFile });
+				return block;
+			}
+			if (!sent.url && !sent.providerFile) return url || providerFile ? inline : block;
+			// A sent reference stays while it still works: a URL while published, a provider file while
+			// this request can carry one (the provider was not quarantined back to inline).
+			const urlUsable = !sent.url || this.#publicationByUrl.has(sent.url);
+			const fileUsable = !sent.providerFile || providerFile !== undefined;
+			if (!urlUsable || !fileUsable) {
+				this.#sentForms.set(key, { epoch, url, providerFile });
+				return block;
+			}
+			if (url === sent.url && providerFile === sent.providerFile) return block;
+			return {
+				...inline,
+				...(sent.url ? { url: sent.url } : {}),
+				...(sent.providerFile ? { providerFile: sent.providerFile } : {}),
+			};
+		});
 	}
 
 	async #recordSavings(source: Context, decorated: Context, model: Model): Promise<void> {

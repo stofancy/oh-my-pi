@@ -9,6 +9,7 @@ import { getProjectDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { LocalBlobBackend } from "../src/blob-broker/broker";
 import { contextHasImageUrls, supportsRemoteImageUrls } from "../src/blob-broker/context-images";
+import type { ProviderFileManager } from "../src/blob-broker/provider-files";
 import { ImageUrlService } from "../src/blob-broker/service";
 import { type BlobPersistence, BlobRegistry } from "../src/blob-broker/store";
 import { wrapStreamFnWithBlobUrlFallback } from "../src/blob-broker/stream-fallback";
@@ -242,6 +243,109 @@ describe("ImageUrlService", () => {
 		expect(await service.decorateContext(context, makeModel("ollama-chat", "ollama"))).toBe(context);
 		service.quarantine("anthropic", "test");
 		expect(await service.decorateContext(context, anthropicModel)).toBe(context);
+	});
+
+	describe("sent forms", () => {
+		const FILE = { provider: "anthropic", id: "file_test" } as const;
+		/** A service whose provider-file upload lands once `upload.landed` flips, attaching `FILE` to every image. */
+		const uploadingService = () => {
+			const upload = { landed: false };
+			const providerFiles = {
+				decorateContext: async (context: Context) =>
+					upload.landed
+						? {
+								...context,
+								messages: context.messages.map(message =>
+									Array.isArray(message.content)
+										? {
+												...message,
+												content: message.content.map(block =>
+													block.type === "image" ? { ...block, providerFile: FILE } : block,
+												),
+											}
+										: message,
+								),
+							}
+						: context,
+			} as unknown as ProviderFileManager;
+			const service = new ImageUrlService(process.cwd(), [], { daemon: false, providerFiles });
+			cleanups.push(() => service.stop());
+			return { service, upload };
+		};
+
+		it("keeps an image sent inline inline for the rest of its epoch after its upload lands", async () => {
+			const { service, upload } = uploadingService();
+			expect(
+				imageAt(await service.decorateContext(makeContext(), anthropicModel, 0), 0, 1).providerFile,
+			).toBeUndefined();
+			upload.landed = true;
+			const sameEpoch = await service.decorateContext(makeContext(), anthropicModel, 0);
+			expect(imageAt(sameEpoch, 0, 1)).toEqual({ type: "image", data: PNG_B64, mimeType: "image/png" });
+			expect(imageAt(sameEpoch, 1, 0).providerFile).toBeUndefined();
+			// A forced event moves the epoch: the new form goes out and holds from then on.
+			expect(imageAt(await service.decorateContext(makeContext(), anthropicModel, 1), 0, 1).providerFile).toEqual(
+				FILE,
+			);
+			expect(imageAt(await service.decorateContext(makeContext(), anthropicModel, 1), 0, 1).providerFile).toEqual(
+				FILE,
+			);
+		});
+
+		it("sends references instead of inline images the byte budget would drop", async () => {
+			const { service, upload } = uploadingService();
+			// The official Anthropic endpoint takes 120 MB of inline images per request.
+			const official = buildModel({ ...anthropicModel, baseUrl: "https://api.anthropic.com", compat: undefined });
+			const big = (index: number) => Buffer.alloc(50_000_000, index).toString("base64").slice(0, 50_000_000);
+			const turns = (count: number): Context => ({
+				messages: Array.from({ length: count }, (_, index) => ({
+					role: "user" as const,
+					content: [{ type: "image" as const, data: big(index), mimeType: "image/png" }],
+					timestamp: index,
+				})),
+			});
+			const providerFiles = (context: Context) =>
+				context.messages.flatMap(message =>
+					Array.isArray(message.content)
+						? message.content.flatMap(block => (block.type === "image" ? [block.providerFile] : []))
+						: [],
+				);
+			// Uploads are down: two images go inline, within the budget.
+			expect(providerFiles(await service.decorateContext(turns(2), official, 0))).toEqual([undefined, undefined]);
+			upload.landed = true;
+			// Within the budget the sent inline form holds; a new image goes by reference.
+			expect(providerFiles(await service.decorateContext(turns(3), official, 0))).toEqual([
+				undefined,
+				undefined,
+				FILE,
+			]);
+			// Uploads go down again: the next image goes inline too, and three inline images exceed the budget.
+			upload.landed = false;
+			await service.decorateContext(turns(4), official, 0);
+			// Kept inline they would still exceed it, and the clamp would drop one: every image switches
+			// to its reference instead, and keeps it.
+			upload.landed = true;
+			expect(providerFiles(await service.decorateContext(turns(4), official, 0))).toEqual([FILE, FILE, FILE, FILE]);
+			expect(providerFiles(await service.decorateContext(turns(4), official, 0))).toEqual([FILE, FILE, FILE, FILE]);
+		});
+
+		it("freezes nothing without an epoch", async () => {
+			const { service, upload } = uploadingService();
+			expect(
+				imageAt(await service.decorateContext(makeContext(), anthropicModel), 0, 1).providerFile,
+			).toBeUndefined();
+			upload.landed = true;
+			expect(imageAt(await service.decorateContext(makeContext(), anthropicModel), 0, 1).providerFile).toEqual(FILE);
+		});
+
+		it("does not let an unepoched call freeze the cached requests' form", async () => {
+			const { service, upload } = uploadingService();
+			// An uncached side request (no epoch) sees the image inline first.
+			await service.decorateContext(makeContext(), anthropicModel);
+			upload.landed = true;
+			expect(imageAt(await service.decorateContext(makeContext(), anthropicModel, 0), 0, 1).providerFile).toEqual(
+				FILE,
+			);
+		});
 	});
 
 	it("serves lazy snapcompact frames on fetch and materializes them for inline retries", async () => {

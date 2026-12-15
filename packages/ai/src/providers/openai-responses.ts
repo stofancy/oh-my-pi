@@ -13,6 +13,7 @@ import type {
 	OpenAICompat,
 	ProviderSessionState,
 	ReasoningSummary,
+	ResponsesToolControls,
 	ServiceTier,
 	StreamFunction,
 	StreamOptions,
@@ -27,6 +28,7 @@ import {
 	sanitizeOpenAIResponsesAssistantHistoryItemsForReplay,
 } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
+import { sendsAdditionalTools } from "../utils/tool-carry";
 import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
@@ -42,6 +44,13 @@ import { getProxyForUrl } from "../utils/proxy";
 import { toolNamesByWire } from "../utils/tool-names";
 import { isOpenAIResponsesProgressEvent } from "../utils/websocket";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
+import { reportProviderLatch } from "../utils/provider-latch";
+import {
+	additionalToolsScopeKey,
+	isAdditionalToolsRejection,
+	planResponsesRequestTools,
+	recordResponsesToolControls,
+} from "./responses-tool-controls";
 import { notifyProviderRetry, waitForRetry } from "../utils/retry-wait";
 import {
 	adaptSchemaForStrict,
@@ -462,6 +471,8 @@ export interface OpenAIResponsesProviderSessionState
 	chains: Map<string, OpenAIResponsesChainState>;
 	/** `configuration_update` effort baselines, keyed by baseUrl/model/session. */
 	effortControls: Map<string, OpenAIEffortControlState<ResponsesStableEffort>>;
+	/** Model scopes whose endpoint rejected `additional_tools` items: they redeclare their tools instead. */
+	additionalToolsRejected: Set<string>;
 	transports?: OpenAIResponsesTransportSessions;
 }
 
@@ -519,6 +530,7 @@ function createOpenAIResponsesProviderSessionState(
 		closeCount: 0,
 		chains: new Map(),
 		effortControls: new Map(),
+		additionalToolsRejected: new Set(),
 		releaseSession: sessionId => {
 			const normalizedSessionId = normalizeOpenAIPromptCacheKey(sessionId);
 			if (!normalizedSessionId) return;
@@ -537,6 +549,7 @@ function createOpenAIResponsesProviderSessionState(
 			state.transports = undefined;
 			clearOpenAIStrictToolsState(state);
 			clearOpenAIReasoningEffortFallbackState(state);
+			state.additionalToolsRejected.clear();
 		},
 	};
 	return state;
@@ -895,6 +908,11 @@ const streamOpenAIResponsesOnce = (
 			// Rebuilt with each request so the table reflects the tools that
 			// survived construction (schema quarantine, strict-mode retry).
 			let wireToolNames: ReadonlyMap<string, string> | undefined;
+			// The endpoint rejected `additional_tools` items: this request and the scope's later ones
+			// redeclare their tools instead.
+			let additionalToolsRejected =
+				strictToolsScope !== undefined &&
+				providerSessionState?.additionalToolsRejected.has(additionalToolsScopeKey(strictToolsScope)) === true;
 			const prepareRequest = async (disableStrictTools = false) => {
 				const builtParams = buildParams(
 					model,
@@ -904,9 +922,11 @@ const streamOpenAIResponsesOnce = (
 					strictToolsScope,
 					disableStrictTools,
 					attemptContext.dropEncryptedReasoning,
+					additionalToolsRejected,
 				);
 				const { params, trailingScaffoldingItems } = builtParams;
 				wireToolNames = builtParams.toolNamesByWire;
+				recordResponsesToolControls(output, builtParams.responsesToolControls);
 				if (chainState && !chainState.disabled) params.store = true;
 				applyReasoningEffortFallbackForRequest(params);
 				const chained: OpenAIResponsesChainedParams =
@@ -1159,6 +1179,27 @@ const streamOpenAIResponsesOnce = (
 								continue;
 							}
 							if (await prepareEncryptedReasoningRetry(error)) continue;
+							if (
+								!additionalToolsRejected &&
+								!requestSignal.aborted &&
+								isAdditionalToolsRejection(error, capturedErrorResponse, chained.params.input)
+							) {
+								additionalToolsRejected = true;
+								if (strictToolsScope && providerSessionState) {
+									const key = additionalToolsScopeKey(strictToolsScope);
+									if (!providerSessionState.additionalToolsRejected.has(key)) {
+										providerSessionState.additionalToolsRejected.add(key);
+										reportProviderLatch(options, model, "additional-tools");
+									}
+								}
+								const fallback = await prepareRequest(forceDisableStrictTools);
+								chained = fallback.chained;
+								activeRawRequestDump.body = chained.params;
+								activeParams = fallback.builtParams.params;
+								activeTrailingScaffoldingItems = fallback.builtParams.trailingScaffoldingItems;
+								activeStrictToolsApplied = fallback.builtParams.strictToolsApplied;
+								continue;
+							}
 							const compiledGrammarTooLarge =
 								model.compat.retryWithoutStrictOnGrammarError &&
 								isCompiledGrammarTooLargeStrictError(error, capturedErrorResponse);
@@ -1174,7 +1215,9 @@ const streamOpenAIResponsesOnce = (
 							if (canRetryWithoutStrictTools) {
 								strictRetryAvailable = false;
 								forceDisableStrictTools = true;
-								disableStrictToolsForScope(providerSessionState, strictToolsScope);
+								if (disableStrictToolsForScope(providerSessionState, strictToolsScope)) {
+									reportProviderLatch(options, model, "strict-tools");
+								}
 								const fallback = await prepareRequest(true);
 								chained = fallback.chained;
 								activeRawRequestDump.body = chained.params;
@@ -1217,6 +1260,7 @@ const streamOpenAIResponsesOnce = (
 								attemptContext.dropEncryptedReasoning,
 							);
 							const currentParams = currentBuilt.params;
+							recordResponsesToolControls(output, currentBuilt.responsesToolControls);
 							// Only ZDR forces `store: false` (the org never persists responses). A
 							// non-ZDR stale baseline is transient, so keep storing: the full-context
 							// retry must be chainable next turn, and the consecutive stale-failure
@@ -1515,7 +1559,10 @@ const streamOpenAIResponsesOnce = (
 
 			const historyPayload = createOpenAIResponsesHistoryPayload(model.provider, nativeOutputItems);
 			// Persisted with the turn so later requests, even after a restart, omit the refused blobs.
-			if (attemptContext.dropEncryptedReasoning) historyPayload.encryptedReasoningFloor = true;
+			if (attemptContext.dropEncryptedReasoning) {
+				historyPayload.encryptedReasoningFloor = true;
+				reportProviderLatch(options, model, "encrypted-reasoning");
+			}
 			output.providerPayload = historyPayload;
 			const replayableResponseItems = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(
 				cloneJsonTree(nativeOutputItems),
@@ -1534,8 +1581,13 @@ const streamOpenAIResponsesOnce = (
 						: activeParams,
 				);
 			if (replayableResponseItems) {
-				if (providerSessionState && providerSessionState.closeCount === closeCountAtStart) {
+				if (
+					providerSessionState &&
+					providerSessionState.closeCount === closeCountAtStart &&
+					!providerSessionState.nativeHistoryReplayWarmed
+				) {
 					providerSessionState.nativeHistoryReplayWarmed = true;
+					reportProviderLatch(options, model, "native-history");
 				}
 				if (chainState) {
 					chainState.lastParams = sentParamsSnapshot();
@@ -1724,12 +1776,33 @@ export function buildParams(
 	strictToolsScope?: OpenAIStrictToolsScope,
 	disableStrictToolsOverride = false,
 	dropEncryptedReasoning = false,
+	disableAdditionalTools = false,
 ): {
 	params: OpenAIResponsesSamplingParams;
 	trailingScaffoldingItems: number;
 	strictToolsApplied: boolean;
 	toolNamesByWire: ReadonlyMap<string, string> | undefined;
+	responsesToolControls: ResponsesToolControls | undefined;
 } {
+	const sourceContext = context;
+	const toolPlan = planResponsesRequestTools(
+		sourceContext,
+		sendsAdditionalTools(model) && !disableAdditionalTools,
+		options?.toolChoice,
+		// `tool_choice` may only name a top-level tool. String-only hosts force by narrowing
+		// top-level tools to the chosen one, so carried tools would stay callable next to it.
+		planned =>
+			!model.compat.supportsToolChoice ||
+			(mapOpenAIResponsesToolChoiceForTools(options?.toolChoice, planned.tools ?? [], model) !== undefined &&
+				(model.compat.supportsNamedToolChoice || planned.messages === sourceContext.messages)),
+	);
+	context = toolPlan.context;
+	const disableStrictTools =
+		disableStrictToolsOverride || isStrictToolsDisabledForScope(providerSessionState, strictToolsScope);
+	const strictMode = !disableStrictTools && model.compat.supportsStrictMode !== false;
+	// Function tools the request's `additional_tools` items declare, and whether any is strict.
+	const additionalFunctionTools: Tool[] = [];
+	let additionalStrict = false;
 	const policy = resolveOpenAICompatPolicy(model, {
 		endpoint: "responses",
 		reasoning: options?.reasoning,
@@ -1769,6 +1842,15 @@ export function buildParams(
 		repairOrphanOutputs: true,
 		toolNaming,
 		dropEncryptedReasoning,
+		additionalToolsItem: tools => {
+			const emitted: Tool[] = [];
+			const converted = convertTools(tools, strictMode, model, undefined, emitted);
+			emitted.forEach((tool, index) => {
+				if (converted[index]?.type === "function") additionalFunctionTools.push(tool);
+			});
+			additionalStrict ||= converted.some(tool => (tool as { strict?: boolean }).strict === true);
+			return { type: "additional_tools", role: "developer", tools: converted };
+		},
 	});
 
 	const systemPrompts = normalizeSystemPrompts(context.systemPrompt);
@@ -1837,12 +1919,9 @@ export function buildParams(
 	// TODO: openai responses has no top-level `frequency_penalty` field as of the current SDK;
 	// `StreamOptions.frequencyPenalty` is intentionally dropped for this provider.
 
-	let strictToolsApplied = false;
+	let strictToolsApplied = additionalStrict;
 	let wireToolNames: ReadonlyMap<string, string> | undefined;
 	if (context.tools) {
-		const disableStrictTools =
-			disableStrictToolsOverride || isStrictToolsDisabledForScope(providerSessionState, strictToolsScope);
-		const strictMode = !disableStrictTools && model.compat.supportsStrictMode !== false;
 		const emittedTools: Tool[] = [];
 		const tools = convertTools(
 			context.tools,
@@ -1853,12 +1932,12 @@ export function buildParams(
 			hasResponsesVideoItems(messages),
 		);
 		params.tools = tools;
-		strictToolsApplied = tools.some(t => (t as { strict?: boolean }).strict === true);
+		strictToolsApplied ||= tools.some(t => (t as { strict?: boolean }).strict === true);
 		if (toolNaming) {
 			// Built from what was declared, so returned calls map back to their tool
 			// and a quarantined tool cannot cause a false wire-name collision.
 			wireToolNames = toolNamesByWire(
-				emittedTools.filter((_, index) => tools[index]?.type === "function"),
+				[...emittedTools.filter((_, index) => tools[index]?.type === "function"), ...additionalFunctionTools],
 				name => encodeResponsesToolName(name, toolNaming),
 			);
 		}
@@ -1933,7 +2012,13 @@ export function buildParams(
 		trailingScaffoldingItems = 1;
 	}
 
-	return { params, trailingScaffoldingItems, strictToolsApplied, toolNamesByWire: wireToolNames };
+	return {
+		params,
+		trailingScaffoldingItems,
+		strictToolsApplied,
+		toolNamesByWire: wireToolNames,
+		responsesToolControls: toolPlan.record,
+	};
 }
 
 /**
